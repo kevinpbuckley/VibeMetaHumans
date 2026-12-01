@@ -221,6 +221,12 @@ namespace VmhSkin
 		TArray<FVertexInstanceID> Instances;
 		TArray<FPolygonGroupID> Groups; // collected and deliberately kept
 		int32 Deleted = 0;
+		// Skeletal mesh descriptions keep their UVs per vertex instance and leave the triangles' shared-UV ids at
+		// INDEX_NONE. A description loaded from disk has its indexers built, so DeleteTriangle's
+		// UVToTriangles.RemoveReferenceFromKey(INDEX_NONE) fails `check(KeyIndex != INDEX_NONE)` and kills the editor
+		// (MeshElementIndexer.cpp:97, seen on a built MetaHuman body, ULTHRAX AB#275). Nothing below queries the UV
+		// indexer, so suspend it for the deletes; Resume marks it stale and Compact rebuilds every indexer.
+		Desc.SuspendUVIndexing();
 		for (const FTriangleID Tri : Triangles)
 		{
 			if (Desc.IsTriangleValid(Tri))
@@ -229,6 +235,7 @@ namespace VmhSkin
 				++Deleted;
 			}
 		}
+		Desc.ResumeUVIndexing();
 		TArray<FVertexID> Vertices;
 		for (const FVertexInstanceID Instance : TSet<FVertexInstanceID>(Instances))
 		{

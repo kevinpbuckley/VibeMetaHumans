@@ -240,3 +240,13 @@ rebuild by themselves in about a minute. Judge hair in PIE: a scene capture may 
 - **Sitting in a long skirt**: a skirt weighted to the legs cannot wrap crossed legs. What shipped: a second mesh
   variant draped over the seated pose, switched by the Blueprint from its thigh angles.
 - Nothing is saved by the editing tools. Save the copies, the bodies and the Blueprint by name.
+- **Cutting a body that was loaded from disk used to kill the editor** (before 2026-12-01): `hide_body_under_garments`
+  and `trim_inner_garment` asserted `KeyIndex != INDEX_NONE` (`MeshElementIndexer.cpp:97`) on the first deleted
+  triangle of a built MetaHuman body, because a skeletal mesh description keeps its UVs per vertex instance and
+  leaves every triangle's shared-UV id at `INDEX_NONE` while the loaded description's UV indexer is built. The cut
+  now suspends UV indexing while it deletes (`VmhSkin::DeleteTriangles`). Dry runs never hit it, so an old build
+  passes a dry run and dies on the real one.
+- **Cut only where the garment really follows the body.** A garment whose sleeves do not follow a folded forearm (a
+  Master Smith outfit on a dance clip) leaves the forearm bare in that pose: if the arms were cut, the hands float.
+  Limit the cut with `keep_boxes` (arms, hands, torso above the waistband) and check every clip with
+  `capture_fit_views` at several times before keeping it.
