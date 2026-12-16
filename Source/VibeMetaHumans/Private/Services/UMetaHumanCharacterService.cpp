@@ -38,8 +38,15 @@
 #include "GroomComponent.h"
 #include "HAL/FileManager.h"
 #include "IAssetTools.h"
+#include "IMessageLogListing.h"
 #include "ImageUtils.h"
+#include "Logging/MessageLog.h"
+#include "Logging/TokenizedMessage.h"
+#include "MessageLogModule.h"
+#include "MetaHumanSDKEditor.h"
+#include "Misc/CoreMisc.h"
 #include "Misc/FileHelper.h"
+#include "Modules/ModuleManager.h"
 #include "TextureCompiler.h"
 #include "InterchangeDnaModule.h"
 #include "Kismet/KismetRenderingLibrary.h"
@@ -418,6 +425,10 @@ namespace
 		double Seconds = 0.0;
 		TArray<FString> Blueprints;
 		FString OutputFolder;
+		FString CommonFolder;
+		FString ErrorCode;
+		TArray<FString> ScriptMessages;
+		TArray<FString> BuildErrors;
 	};
 	TMap<FString, FBuildAsyncState> GPendingBuilds;
 
@@ -1926,7 +1937,115 @@ FString UMetaHumanCharacterService::CanBuild(const FString& CharacterPath)
 	return CharacterResult(Ctx, Out);
 }
 
-FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FString& PipelineType, const FString& Quality, const FString& BuildPath, const FString& NameOverride, bool bPreserveBlueprintCustomization)
+namespace
+{
+	FString WithoutTrailingSlashes(const FString& Path)
+	{
+		FString Out = Path;
+		while (Out.Len() > 1 && Out.EndsWith(TEXT("/")))
+		{
+			Out.LeftChopInline(1);
+		}
+		return Out;
+	}
+
+	/** Whether Path is in the project's own /Game content: its closest registered mount is /Game/ (not a nested one). */
+	bool IsInGameContent(const FString& Path)
+	{
+		return Path.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive)
+			&& FPackageName::GetPackageMountPoint(Path, /*InWithoutSlashes*/ false) == FName(TEXT("/Game/"));
+	}
+
+	/** Longest common folder accepted: the shared assets add their own subfolders and names below it. */
+	constexpr int32 MaxCommonFolderLength = 160;
+
+	/**
+	 * Why a common folder cannot be used ("" when it can); OutFolder is the folder without trailing slashes.
+	 * The build copies the shared MetaHuman assets into it, so it must be project content under /Game (not engine or
+	 * plugin content), and the request must name a BuildPath under /Game so the character's folder is known.
+	 */
+	FString CheckCommonFolder(const FString& InFolder, int64 PipelineValue, const FString& BuildPath, FString& OutFolder)
+	{
+		OutFolder = WithoutTrailingSlashes(InFolder);
+		if (OutFolder.IsEmpty())
+		{
+			return FString();
+		}
+		if (PipelineValue == static_cast<int64>(EMetaHumanDefaultPipelineType::UEFN))
+		{
+			return TEXT("the UEFN pipeline does not use a common folder (the engine uses it for Cinematic and Optimized only)");
+		}
+		const FString Output = WithoutTrailingSlashes(BuildPath);
+		if (!IsInGameContent(Output + TEXT("/")))
+		{
+			return FString::Printf(TEXT("a common folder needs an explicit BuildPath under /Game (e.g. /Game/MetaHumans), not '%s'"), *BuildPath);
+		}
+		if (OutFolder.Len() > MaxCommonFolderLength)
+		{
+			return FString::Printf(TEXT("'%s' is longer than %d characters"), *OutFolder, MaxCommonFolderLength);
+		}
+		FText Reason;
+		if (!IsInGameContent(OutFolder)
+			|| !FPackageName::IsValidLongPackageName(OutFolder, /*bIncludeReadOnlyRoots*/ false, &Reason))
+		{
+			return FString::Printf(TEXT("'%s' must be a content folder under /Game, such as /Game/MetaHumans/Common%s%s"), *OutFolder, Reason.IsEmpty() ? TEXT("") : TEXT(": "), *Reason.ToString());
+		}
+		return FString();
+	}
+
+	/** Why CommonFolder overlaps the folder build() writes the character into (BuildPath / NameOverride or name), or "". */
+	FString CheckCommonFolderOverlap(const FString& CommonFolder, const FString& BuildPath, const FString& NameOverride, const FString& CharacterName)
+	{
+		if (CommonFolder.IsEmpty())
+		{
+			return FString();
+		}
+		const FString OutputFolder = WithoutTrailingSlashes(BuildPath) / (NameOverride.IsEmpty() ? CharacterName : NameOverride);
+		auto IsInside = [](const FString& Inner, const FString& Outer)
+		{
+			return Inner.Equals(Outer, ESearchCase::IgnoreCase) || Inner.StartsWith(Outer + TEXT("/"), ESearchCase::IgnoreCase);
+		};
+		if (IsInside(CommonFolder, OutputFolder) || IsInside(OutputFolder, CommonFolder))
+		{
+			return FString::Printf(TEXT("'%s' overlaps the character's output folder %s: use a folder beside it, e.g. <BuildPath>/Common"), *CommonFolder, *OutputFolder);
+		}
+		return FString();
+	}
+
+	TSharedRef<IMessageLogListing> MetaHumanMessageLog()
+	{
+		FMessageLogModule& MessageLogModule = FModuleManager::LoadModuleChecked<FMessageLogModule>(TEXT("MessageLog"));
+		return MessageLogModule.GetLogListing(UE::MetaHuman::MessageLogName);
+	}
+
+	/**
+	 * Errors in the MetaHuman message log (the engine's own test for a failed build, ReportMessageLogErrors). Counted
+	 * unfiltered; the text comes from the listing, whose UI filters can hide entries, so a hidden error still counts.
+	 */
+	TArray<FString> MetaHumanMessageLogErrors()
+	{
+		TArray<FString> Errors;
+		const int32 Count = FMessageLog(UE::MetaHuman::MessageLogName).NumMessages(EMessageSeverity::Error);
+		if (Count == 0)
+		{
+			return Errors;
+		}
+		for (const TSharedRef<FTokenizedMessage>& Message : MetaHumanMessageLog()->GetFilteredMessages())
+		{
+			if (Message->GetSeverity() <= EMessageSeverity::Error)
+			{
+				Errors.Add(Message->ToText().ToString());
+			}
+		}
+		if (Errors.Num() < Count)
+		{
+			Errors.Add(FString::Printf(TEXT("%d error(s) in the MetaHuman message log are hidden by its filters"), Count - Errors.Num()));
+		}
+		return Errors;
+	}
+}
+
+FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FString& PipelineType, const FString& Quality, const FString& BuildPath, const FString& NameOverride, bool bPreserveBlueprintCustomization, const FString& CommonFolderPath)
 {
 	const UEnum* PipelineEnum = StaticEnum<EMetaHumanDefaultPipelineType>();
 	const UEnum* QualityEnum = StaticEnum<EMetaHumanQualityLevel>();
@@ -1939,6 +2058,25 @@ FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FS
 	if (QualityValue == INDEX_NONE)
 	{
 		return VmhJson::Error(TEXT("BAD_QUALITY"), FString::Printf(TEXT("Quality must be one of: %s"), *VmhJson::EnumNames(QualityEnum)));
+	}
+	FString CommonFolder;
+	const FString CommonFolderError = CheckCommonFolder(CommonFolderPath, PipelineValue, BuildPath, CommonFolder);
+	if (!CommonFolderError.IsEmpty())
+	{
+		return VmhJson::Error(TEXT("BAD_COMMON_FOLDER"), CommonFolderError);
+	}
+	if (!CommonFolder.IsEmpty())
+	{
+		// refuse an overlapping folder before the character is opened for editing
+		FString LoadError;
+		if (const UMetaHumanCharacter* Character = LoadCharacter(CharacterPath, LoadError))
+		{
+			const FString OverlapError = CheckCommonFolderOverlap(CommonFolder, BuildPath, NameOverride, Character->GetName());
+			if (!OverlapError.IsEmpty())
+			{
+				return VmhJson::Error(TEXT("BAD_COMMON_FOLDER"), OverlapError);
+			}
+		}
 	}
 
 	FEditContext Ctx = OpenForEdit(CharacterPath, true);
@@ -1957,6 +2095,7 @@ FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FS
 	Params.PipelineQuality = static_cast<EMetaHumanQualityLevel>(QualityValue);
 	Params.AbsoluteBuildPath = BuildPath;
 	Params.NameOverride = NameOverride;
+	Params.CommonFolderPath = CommonFolder;
 
 	const FString Root = BuildPath.IsEmpty() ? TEXT("/Game/MetaHumans") : BuildPath;
 	const FString Leaf = NameOverride.IsEmpty() ? Ctx.Character->GetName() : NameOverride;
@@ -1975,8 +2114,33 @@ FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FS
 	}
 
 	const double Start = FPlatformTime::Seconds();
-	Ctx.Subsystem->BuildMetaHuman(Ctx.Character, Params);
+	TArray<FString> ScriptMessages;
+	if (CommonFolder.IsEmpty())
+	{
+		Ctx.Subsystem->BuildMetaHuman(Ctx.Character, Params);
+	}
+	else
+	{
+		// Copying the control rigs into a common folder makes Control Rig code report errors ("Cannot break link")
+		// through the script exception handler even when the assembly succeeds; from Python or MCP they became an
+		// exception that discarded this result. Log them as the default handler does and return them instead; the
+		// build's own success is judged from the MetaHuman message log below.
+		FScopedScriptExceptionHandler ScriptHandler([&ScriptMessages](ELogVerbosity::Type Verbosity, const TCHAR* Message, const TCHAR* Stack)
+		{
+			const TCHAR* SafeMessage = Message ? Message : TEXT("");
+			FScriptExceptionHandler::LoggingExceptionHandler(Verbosity, SafeMessage, Stack ? Stack : TEXT(""));
+			ScriptMessages.Add(FString::Printf(TEXT("%s: %s"), ToString(Verbosity), SafeMessage));
+		});
+		// the engine clears this log only once it reaches the assembly; clear it here so earlier errors never count
+		MetaHumanMessageLog()->ClearMessages();
+		Ctx.Subsystem->BuildMetaHuman(Ctx.Character, Params);
+	}
 	const double Seconds = FPlatformTime::Seconds() - Start;
+
+	// the engine's own rule (ReportMessageLogErrors): any error in the MetaHuman message log means the build failed,
+	// e.g. conflicting assets already in the common folder, which stops it after the Blueprint was written. Reported
+	// below, after the Blueprint restore, which still runs.
+	const TArray<FString> BuildErrors = CommonFolder.IsEmpty() ? TArray<FString>() : MetaHumanMessageLogErrors();
 
 	TArray<FString> Blueprints = VmhAssets::FindAssetsOfClass(TEXT("/Script/Engine.Blueprint"), Root / Leaf);
 	if (Blueprints.Num() == 0)
@@ -1988,8 +2152,14 @@ FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FS
 	Out->SetStringField(TEXT("pipeline_type"), PipelineEnum->GetNameStringByValue(PipelineValue));
 	Out->SetStringField(TEXT("quality"), QualityEnum->GetNameStringByValue(QualityValue));
 	Out->SetStringField(TEXT("output_folder"), Root / Leaf);
+	Out->SetStringField(TEXT("common_folder"), CommonFolder);
 	Out->SetNumberField(TEXT("seconds"), Seconds);
 	Out->SetArrayField(TEXT("blueprints"), VmhJson::StringArray(Blueprints));
+	if (ScriptMessages.Num() > 0)
+	{
+		Out->SetArrayField(TEXT("script_messages"), VmhJson::StringArray(ScriptMessages));
+		Out->SetStringField(TEXT("script_messages_hint"), TEXT("what Blueprint or Control Rig code reported while the build copied assets into the common folder (also in the output log); whether the build succeeded is decided by the MetaHuman message log (build_errors)"));
+	}
 
 	if (bPreserveBlueprintCustomization)
 	{
@@ -2029,11 +2199,17 @@ FString UMetaHumanCharacterService::Build(const FString& CharacterPath, const FS
 		Out->SetArrayField(TEXT("unsaved_ghost_packages"), VmhJson::StringArray(Ghosts));
 		Out->SetStringField(TEXT("ghost_hint"), TEXT("leave these unsaved (their save fails): they clear on a level change plus garbage collection; save the other dirty packages by name"));
 	}
+	if (BuildErrors.Num() > 0)
+	{
+		Out->SetArrayField(TEXT("build_errors"), VmhJson::StringArray(BuildErrors));
+		Out->SetStringField(TEXT("hint"), TEXT("the build stopped part-way: fix what build_errors names (e.g. move or delete the conflicting asset in the common folder) and build again; do not use or save the Blueprint it left"));
+		return VmhJson::Error(TEXT("BUILD_FAILED"), FString::Printf(TEXT("the MetaHuman message log has errors (see build_errors): %s"), *BuildErrors[0]), Out);
+	}
 	Out->SetStringField(TEXT("hint"), TEXT("Place the Blueprint in a level; its Live Link / animation inputs are on the actor. Save all packages afterwards."));
 	return CharacterResult(Ctx, Out);
 }
 
-FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, const FString& PipelineType, const FString& Quality, const FString& BuildPath, const FString& NameOverride, bool bPreserveBlueprintCustomization)
+FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, const FString& PipelineType, const FString& Quality, const FString& BuildPath, const FString& NameOverride, bool bPreserveBlueprintCustomization, const FString& CommonFolderPath)
 {
 	// validate up front, exactly like build(), so a bad request fails now rather than on the deferred tick
 	const UEnum* PipelineEnum = StaticEnum<EMetaHumanDefaultPipelineType>();
@@ -2046,11 +2222,23 @@ FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, con
 	{
 		return VmhJson::Error(TEXT("BAD_QUALITY"), FString::Printf(TEXT("Quality must be one of: %s"), *VmhJson::EnumNames(QualityEnum)));
 	}
+	const int64 PipelineValue = PipelineType.IsEmpty() ? static_cast<int64>(EMetaHumanDefaultPipelineType::Cinematic) : VmhJson::ParseEnum(PipelineEnum, PipelineType);
+	FString CommonFolder;
+	const FString CommonFolderError = CheckCommonFolder(CommonFolderPath, PipelineValue, BuildPath, CommonFolder);
+	if (!CommonFolderError.IsEmpty())
+	{
+		return VmhJson::Error(TEXT("BAD_COMMON_FOLDER"), CommonFolderError);
+	}
 	FString LoadErr;
 	UMetaHumanCharacter* Character = LoadCharacter(CharacterPath, LoadErr);
 	if (!Character)
 	{
 		return VmhJson::Error(TEXT("CHARACTER_NOT_FOUND"), LoadErr);
+	}
+	const FString OverlapError = CheckCommonFolderOverlap(CommonFolder, BuildPath, NameOverride, Character->GetName());
+	if (!OverlapError.IsEmpty())
+	{
+		return VmhJson::Error(TEXT("BAD_COMMON_FOLDER"), OverlapError);
 	}
 	FText Reason;
 	UMetaHumanCharacterEditorSubsystem* Subsystem = GEditor ? GEditor->GetEditorSubsystem<UMetaHumanCharacterEditorSubsystem>() : nullptr;
@@ -2073,9 +2261,10 @@ FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, con
 	FBuildAsyncState& State = GPendingBuilds.Add(Path);
 	State = FBuildAsyncState();
 	State.OutputFolder = BuildPath.IsEmpty() ? TEXT("/Game/MetaHumans") : BuildPath;
+	State.CommonFolder = CommonFolder;
 
 	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
-		[Path, PipelineType, Quality, BuildPath, NameOverride, bPreserveBlueprintCustomization](float) -> bool
+		[Path, PipelineType, Quality, BuildPath, NameOverride, bPreserveBlueprintCustomization, CommonFolder](float) -> bool
 		{
 			FBuildAsyncState* S = GPendingBuilds.Find(Path);
 			if (!S)
@@ -2084,7 +2273,7 @@ FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, con
 			}
 			S->Status = TEXT("running");
 			const double Start = FPlatformTime::Seconds();
-			const FString Result = UMetaHumanCharacterService::Build(Path, PipelineType, Quality, BuildPath, NameOverride, bPreserveBlueprintCustomization);
+			const FString Result = UMetaHumanCharacterService::Build(Path, PipelineType, Quality, BuildPath, NameOverride, bPreserveBlueprintCustomization, CommonFolder);
 			S = GPendingBuilds.Find(Path); // the map may have grown during the build (another character's request)
 			if (!S)
 			{
@@ -2101,8 +2290,24 @@ FString UMetaHumanCharacterService::BuildAsync(const FString& CharacterPath, con
 			S->Status = bOk ? TEXT("done") : TEXT("failed");
 			if (Parsed.IsValid())
 			{
-				if (!bOk) { Parsed->TryGetStringField(TEXT("error"), S->Error); }
+				if (!bOk) { Parsed->TryGetStringField(TEXT("error"), S->Error); Parsed->TryGetStringField(TEXT("error_code"), S->ErrorCode); }
 				Parsed->TryGetStringField(TEXT("output_folder"), S->OutputFolder);
+				const TArray<TSharedPtr<FJsonValue>>* Messages = nullptr;
+				if (Parsed->TryGetArrayField(TEXT("script_messages"), Messages))
+				{
+					for (const TSharedPtr<FJsonValue>& Message : *Messages)
+					{
+						S->ScriptMessages.Add(Message->AsString());
+					}
+				}
+				const TArray<TSharedPtr<FJsonValue>>* Errors = nullptr;
+				if (Parsed->TryGetArrayField(TEXT("build_errors"), Errors))
+				{
+					for (const TSharedPtr<FJsonValue>& Error : *Errors)
+					{
+						S->BuildErrors.Add(Error->AsString());
+					}
+				}
 				const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 				if (Parsed->TryGetArrayField(TEXT("blueprints"), Arr))
 				{
@@ -2139,7 +2344,20 @@ FString UMetaHumanCharacterService::GetBuildStatus(const FString& CharacterPath)
 	Out->SetStringField(TEXT("status"), State->Status);
 	Out->SetNumberField(TEXT("seconds"), State->Seconds);
 	Out->SetStringField(TEXT("output_folder"), State->OutputFolder);
+	Out->SetStringField(TEXT("common_folder"), State->CommonFolder);
+	if (!State->ErrorCode.IsEmpty())
+	{
+		Out->SetStringField(TEXT("error_code"), State->ErrorCode);
+	}
 	Out->SetArrayField(TEXT("blueprints"), VmhJson::StringArray(State->Blueprints));
+	if (State->ScriptMessages.Num() > 0)
+	{
+		Out->SetArrayField(TEXT("script_messages"), VmhJson::StringArray(State->ScriptMessages));
+	}
+	if (State->BuildErrors.Num() > 0)
+	{
+		Out->SetArrayField(TEXT("build_errors"), VmhJson::StringArray(State->BuildErrors));
+	}
 	if (!State->Error.IsEmpty())
 	{
 		Out->SetStringField(TEXT("error"), State->Error);

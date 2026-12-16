@@ -75,6 +75,7 @@ public class VibeMetaHumans : ModuleRules
 				// MetaHuman SDK + core tech (face/body state types, capture data, realtime pipeline models)
 				"MetaHumanSDKRuntime",
 				"MetaHumanSDKEditor",
+				"MessageLog",               // the MetaHuman message log: a build with a common folder reports its errors there
 				"MetaHumanCoreTech",
 				"MetaHumanCoreTechLib",
 				"MetaHumanCaptureData",
