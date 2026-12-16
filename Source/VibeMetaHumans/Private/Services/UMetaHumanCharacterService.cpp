@@ -1949,11 +1949,15 @@ namespace
 		return Out;
 	}
 
-	/** Whether Path is in the project's own /Game content: its closest registered mount is /Game/ (not a nested one). */
+	/**
+	 * Whether Path (no trailing slash) is a folder in the project's own /Game content: below /Game itself, and its
+	 * closest registered mount is /Game/, not one nested under it. Asked with a trailing slash, so a nested mount's
+	 * own root counts as that mount.
+	 */
 	bool IsInGameContent(const FString& Path)
 	{
-		return Path.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive)
-			&& FPackageName::GetPackageMountPoint(Path, /*InWithoutSlashes*/ false) == FName(TEXT("/Game/"));
+		return Path.StartsWith(TEXT("/Game/"), ESearchCase::CaseSensitive) && Path.Len() > 6
+			&& FPackageName::GetPackageMountPoint(Path + TEXT("/"), /*InWithoutSlashes*/ false) == FName(TEXT("/Game/"));
 	}
 
 	/** Longest common folder accepted: the shared assets add their own subfolders and names below it. */
@@ -1976,9 +1980,9 @@ namespace
 			return TEXT("the UEFN pipeline does not use a common folder (the engine uses it for Cinematic and Optimized only)");
 		}
 		const FString Output = WithoutTrailingSlashes(BuildPath);
-		if (!IsInGameContent(Output + TEXT("/")))
+		if (!IsInGameContent(Output))
 		{
-			return FString::Printf(TEXT("a common folder needs an explicit BuildPath under /Game (e.g. /Game/MetaHumans), not '%s'"), *BuildPath);
+			return FString::Printf(TEXT("a common folder needs an explicit BuildPath in a folder under /Game (e.g. /Game/MetaHumans), not '%s'"), *BuildPath);
 		}
 		if (OutFolder.Len() > MaxCommonFolderLength)
 		{

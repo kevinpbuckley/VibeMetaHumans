@@ -147,8 +147,8 @@ grooms under `/Game/MetaHumans/<Name>`.
    The optional seventh argument `common_folder_path` (Cinematic and Optimized) is where the build copies the
    shared MetaHuman assets its Blueprint references, as the editor's Build button does (default there:
    `/Game/MetaHumans/Common`). A trial build can get its own, e.g.
-   `build(c, "Cinematic", "Cinematic", "/Game/Trials/T1", "", False, "/Game/Trials/T1/Common")`. It must be under
-   `/Game`, needs an explicit build path, and must not overlap the character's output folder (`BAD_COMMON_FOLDER`).
+   `build(c, "Cinematic", "Cinematic", "/Game/Trials/T1", "", False, "/Game/Trials/T1/Common")`. It must be a folder
+   under `/Game`, needs an explicit build path in a folder under `/Game`, and must not overlap the character's output folder (`BAD_COMMON_FOLDER`).
    Empty (the default) copies nothing: the Blueprint then references the MetaHuman plugin's content. The result's
    `common_folder` names the folder used; `script_messages` lists what Control Rig code reported while its rigs were
    copied (a clean build has some). With a common folder, a build whose MetaHuman message log has errors (e.g. a
@@ -156,8 +156,8 @@ grooms under `/Game/MetaHumans/<Name>`.
    A build can take 4-5 minutes (texture bakes, groom bindings) and a client that waits on one tool
    call that long can time out and drop its Unreal tools (2026-10-06): `build_async(c, ...)` queues it
    on a later editor tick and returns at once (`status: "queued"`), then poll `get_build_status(c)`
-   (`queued|running|done|failed`, `seconds`, `blueprints`, `common_folder`, and on failure `error_code` and
-   `build_errors`) rather than waiting on `build` itself. The
+   (`queued|running|done|failed`, `seconds`, `blueprints`, `common_folder`, `script_messages`, and on failure
+   `error_code` and `build_errors`) rather than waiting on `build` itself. The
    build still blocks the game thread once it starts - this only frees the RPC call, not the editor.
 8. `save(c)` and `end_edit(c)`. **Never call `save` (or `MetaHumanCharacterService.save`) on a
    character that is still in an edit session and expect it to return quickly: it now ROUTES to

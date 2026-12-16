@@ -262,11 +262,12 @@ public:
 	 * BuildPath: content folder root (default /Game/MetaHumans); NameOverride: folder/asset name instead of the character name.
 	 * CommonFolderPath (Cinematic and Optimized): where the build copies the shared MetaHuman assets (skeletons,
 	 * materials, rigs) its Blueprint then references, as the editor's Build button does (its default is
-	 * /Game/MetaHumans/Common). A trial build can get a folder of its own, e.g. <BuildPath>/Common. It must be under
-	 * /Game, needs an explicit BuildPath, and must not overlap the character's output folder (else BAD_COMMON_FOLDER,
-	 * before anything is built or opened for editing); UEFN refuses one. Empty (the default) copies nothing: the Blueprint references the MetaHuman
-	 * plugin's content, as before. With a common folder, errors in the MetaHuman message log return BUILD_FAILED
-	 * (build_errors; a requested Blueprint restore still runs), and messages Control Rig code reports while its rigs are copied are returned in script_messages
+	 * /Game/MetaHumans/Common). A trial build can get a folder of its own, e.g. <BuildPath>/Common. It must be a folder
+	 * under /Game, needs an explicit BuildPath in a folder under /Game, and must not overlap the character's output
+	 * folder (else BAD_COMMON_FOLDER, before anything is built or opened for editing); UEFN refuses one. Empty (the
+	 * default) copies nothing: the Blueprint references the MetaHuman plugin's content, as before. With a common
+	 * folder, errors in the MetaHuman message log return BUILD_FAILED (build_errors; a requested Blueprint restore
+	 * still runs), and messages Control Rig code reports while its rigs are copied are returned in script_messages
 	 * instead of raising.
 	 * Returns the Blueprints found under the output folder and the common folder used ("common_folder").
 	 *

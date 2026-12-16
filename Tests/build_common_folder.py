@@ -133,7 +133,8 @@ try:
         for why, folder in refused.items():
             r = call(fn, character, "Cinematic", "Cinematic", TEST + "/Bad", "", False, folder)
             check(f"{fn_name} refuses {why}", r.get("success") is False and r.get("error_code") == "BAD_COMMON_FOLDER", r)
-        for why, build_path in (("without a build path", ""), ("with a build path outside /Game", "/NoSuchMount/Out")):
+        for why, build_path in (("without a build path", ""), ("with a build path outside /Game", "/NoSuchMount/Out"),
+                                ("with /Game itself as the build path", "/Game")):
             r = call(fn, character, "Cinematic", "Cinematic", build_path, "", False, TEST + "/BadCommon")
             check(f"{fn_name} refuses a common folder {why}", r.get("success") is False and
                   r.get("error_code") == "BAD_COMMON_FOLDER", r)
