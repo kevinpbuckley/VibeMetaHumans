@@ -2542,8 +2542,12 @@ namespace
 	}
 }
 
-FString UMetaHumanCharacterService::ImportFromCustomMesh(const FString& CharacterPath, const FString& MeshPath, const FString& HeadMeshPath, bool bAutoSolve, bool bTrackFace, int32 TrackingImageSize)
+FString UMetaHumanCharacterService::ImportFromCustomMesh(const FString& CharacterPath, const FString& MeshPath, const FString& HeadMeshPath, bool bAutoSolve, bool bTrackFace, int32 TrackingImageSize, bool bRequireFaceTracking)
 {
+	if (bRequireFaceTracking && !bTrackFace)
+	{
+		return VmhJson::Error(TEXT("BAD_ARGS"), TEXT("bRequireFaceTracking needs bTrackFace=true: a solve that must track the face cannot skip the tracking"));
+	}
 	FMetaHumanCharacterTargetMeshKey Key;
 	UObject* Mesh = nullptr;
 	UObject* Head = nullptr;
@@ -2620,6 +2624,17 @@ FString UMetaHumanCharacterService::ImportFromCustomMesh(const FString& Characte
 			Params.CurveTrackingPoints = Curves;
 			Params.CameraViewInfo = Tracking.CameraViewInfo;
 			Params.ImageSize = Tracking.ImageSize;
+		}
+		else if (bRequireFaceTracking)
+		{
+			// before the solve: ConformToTargetMeshes resets the body and face states when it auto-solves
+			Out->SetArrayField(TEXT("warnings"), VmhJson::StringArray(Warnings));
+			Out->SetBoolField(TEXT("solved"), false);
+			Out->SetStringField(TEXT("character"), Ctx.Character->GetPathName());
+			FString RenderPath;
+			const bool bRender = Out->TryGetStringField(TEXT("face_render"), RenderPath) && IFileManager::Get().FileExists(*RenderPath);
+			return VmhJson::Error(TEXT("FACE_TRACKING_FAILED"), FString::Printf(TEXT("face tracking failed (%s); bRequireFaceTracking is set, so the conform did not run: no solve, no reset and no tracking stored, the face and body geometry are as they were (the character stays open for editing)%s"),
+				*TrackError, bRender ? TEXT("; see face_render") : TEXT("; no face render was written")), Out);
 		}
 		else
 		{
